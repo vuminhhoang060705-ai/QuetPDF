@@ -15,15 +15,26 @@ struct QuetPDFApp: App {
     }
 }
 
+final class Nav: ObservableObject {
+    @Published var path = NavigationPath()
+}
+
 struct RootView: View {
     @EnvironmentObject var store: DocStore
+    @StateObject private var nav = Nav()
     @Environment(\.scenePhase) private var phase
     @AppStorage("lockEnabled") private var lockEnabled = false
     @State private var unlocked = false
 
     var body: some View {
         ZStack {
-            HomeView()
+            NavigationStack(path: $nav.path) {
+                LibraryView(folder: nil)
+                    .navigationDestination(for: PDFDoc.self) { DocView(doc: $0) }
+                    .navigationDestination(for: FolderRef.self) { LibraryView(folder: $0.url) }
+            }
+            .environmentObject(nav)
+            .overlay { if store.busy { BusyHUD(text: store.status) } }
             if lockEnabled && !unlocked {
                 LockView { withAnimation { unlocked = true } }
                     .transition(.opacity)
@@ -37,32 +48,77 @@ struct RootView: View {
     }
 }
 
-// MARK: - Màn hình chính
+enum ScanKind: Int, Identifiable {
+    case doc, card
+    var id: Int { rawValue }
+}
 
-struct HomeView: View {
+/// Menu "Chuyển vào thư mục".
+struct MoveMenu: View {
+    let url: URL
+    var onMoved: (URL) -> Void
+    var onNewFolder: () -> Void
     @EnvironmentObject var store: DocStore
+
+    var body: some View {
+        Menu {
+            if !sameFile(url.deletingLastPathComponent(), store.root) {
+                Button { if let u = store.move(url, to: store.root) { onMoved(u) } } label: {
+                    Label("Ra ngoài cùng", systemImage: "arrow.up.doc")
+                }
+            }
+            ForEach(store.folders.filter { !sameFile($0.url, url.deletingLastPathComponent()) }) { f in
+                Button { if let u = store.move(url, to: f.url) { onMoved(u) } } label: {
+                    Label(f.name, systemImage: "folder")
+                }
+            }
+            Button { onNewFolder() } label: { Label("Thư mục mới…", systemImage: "folder.badge.plus") }
+        } label: { Label("Chuyển vào thư mục", systemImage: "folder") }
+    }
+}
+
+// MARK: - Danh sách tài liệu (màn hình chính và từng thư mục)
+
+struct LibraryView: View {
+    let folder: URL?
+
+    @EnvironmentObject var store: DocStore
+    @EnvironmentObject var nav: Nav
     @AppStorage("filter") private var filterRaw = ScanFilter.enhanced.rawValue
     @AppStorage("pageSize") private var sizeRaw = PageSize.a4.rawValue
     @AppStorage("quality") private var qualityRaw = PDFQuality.medium.rawValue
     @AppStorage("autoShare") private var autoShare = false
     @AppStorage("ocr") private var ocr = true
+    @AppStorage("review") private var review = false
     @AppStorage("sort") private var sortRaw = DocSort.date.rawValue
 
-    @State private var path: [PDFDoc] = []
-    @State private var showScanner = false
+    @State private var scan: ScanKind?
+    @State private var pending: [UIImage] = []
+    @State private var pendingKind: ScanKind = .doc
+    @State private var cardIntro = false
     @State private var showPicker = false
     @State private var showImporter = false
     @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var reviewBatch: ReviewBatch?
     @State private var share: ShareItem?
     @State private var showSettings = false
     @State private var search = ""
     @State private var message: String?
     @State private var selecting = false
     @State private var selected: [URL] = []
+    @State private var askFolder = false
+    @State private var folderName = ""
+    @State private var moveAfterCreate: URL?
+    @State private var renaming: FolderRef?
+    @State private var deleting: FolderRef?
+
+    private var isRoot: Bool { folder == nil }
+    private var dir: URL { folder ?? store.root }
 
     private var shown: [PDFDoc] {
         let q = search.trimmingCharacters(in: .whitespaces)
-        let list = q.isEmpty ? store.docs : store.docs.filter { $0.name.localizedCaseInsensitiveContains(q) }
+        let base = (isRoot && !q.isEmpty) ? store.docs : store.docs(in: dir)
+        let list = q.isEmpty ? base : base.filter { $0.name.localizedCaseInsensitiveContains(q) }
         switch DocSort(rawValue: sortRaw) ?? .date {
         case .date: return list
         case .name: return list.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -71,61 +127,85 @@ struct HomeView: View {
     }
 
     var body: some View {
-        NavigationStack(path: $path) {
-            List {
-                Section { actionCard }
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
+        List {
+            Section { actionCard }
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
 
+            if isRoot && search.isEmpty {
                 Section {
-                    if shown.isEmpty {
-                        VStack(spacing: 8) {
-                            Image(systemName: "doc.viewfinder").font(.system(size: 40)).foregroundColor(.secondary)
-                            Text(search.isEmpty ? "Chưa có tài liệu nào" : "Không tìm thấy")
-                                .foregroundColor(.secondary)
-                        }
-                        .frame(maxWidth: .infinity).padding(.vertical, 30)
-                        .listRowBackground(Color.clear)
+                    ForEach(store.folders) { f in folderRow(f) }
+                    if store.folders.isEmpty {
+                        Text("Tạo thư mục để chia tài liệu: Học tập, Giấy tờ, Hoá đơn…")
+                            .font(.footnote).foregroundColor(.secondary)
                     }
-                    ForEach(shown) { doc in row(doc) }
                 } header: {
                     HStack {
-                        Text("Tài liệu (\(store.docs.count)) · \(fmtSize(store.totalSize))")
+                        Text("Thư mục")
                         Spacer()
-                        if store.docs.count > 1 {
-                            Button(selecting ? "Xong" : "Gộp PDF") {
-                                selecting.toggle(); selected = []
-                            }
+                        Button { askFolder = true } label: { Label("Mới", systemImage: "folder.badge.plus") }
                             .font(.footnote.weight(.semibold))
                             .textCase(nil)
-                        }
                     }
                 }
             }
-            .navigationTitle("Quét PDF")
-            .searchable(text: $search, prompt: "Tìm tài liệu")
-            .refreshable { store.reload() }
-            .toolbar {
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Menu {
-                        Picker("Sắp xếp", selection: $sortRaw) {
-                            ForEach(DocSort.allCases) { Text($0.title).tag($0.rawValue) }
+
+            Section {
+                if shown.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "doc.viewfinder").font(.system(size: 40)).foregroundColor(.secondary)
+                        Text(search.isEmpty ? "Chưa có tài liệu nào" : "Không tìm thấy")
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity).padding(.vertical, 30)
+                    .listRowBackground(Color.clear)
+                }
+                ForEach(shown) { doc in row(doc) }
+            } header: {
+                HStack {
+                    let ds = store.docs(in: dir)
+                    Text("Tài liệu (\(ds.count)) · \(fmtSize(isRoot ? store.totalSize : ds.reduce(0) { $0 + $1.size }))")
+                    Spacer()
+                    if ds.count > 1 {
+                        Button(selecting ? "Xong" : "Gộp PDF") {
+                            selecting.toggle(); selected = []
                         }
-                    } label: { Image(systemName: "arrow.up.arrow.down") }
+                        .font(.footnote.weight(.semibold))
+                        .textCase(nil)
+                    }
+                }
+            }
+        }
+        .navigationTitle(folder?.lastPathComponent ?? "Quét PDF")
+        .searchable(text: $search, prompt: isRoot ? "Tìm trong tất cả tài liệu" : "Tìm trong thư mục")
+        .refreshable { store.reload() }
+        .toolbar {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Menu {
+                    Picker("Sắp xếp", selection: $sortRaw) {
+                        ForEach(DocSort.allCases) { Text($0.title).tag($0.rawValue) }
+                    }
+                } label: { Image(systemName: "arrow.up.arrow.down") }
+                if isRoot {
                     Button { showSettings = true } label: { Image(systemName: "gearshape") }
                 }
             }
-            .navigationDestination(for: PDFDoc.self) { DocView(doc: $0) }
-            .safeAreaInset(edge: .bottom) {
-                if selecting { mergeBar }
-            }
         }
-        .fullScreenCover(isPresented: $showScanner) {
+        .safeAreaInset(edge: .bottom) {
+            if selecting { mergeBar }
+        }
+        .fullScreenCover(item: $scan, onDismiss: handleScanned) { kind in
             DocumentScanner(onFinish: { imgs in
-                showScanner = false
-                Task { await export(imgs) }
-            }, onCancel: { showScanner = false })
+                pending = imgs
+                pendingKind = kind
+                scan = nil
+            }, onCancel: { scan = nil })
             .ignoresSafeArea()
+        }
+        .confirmationDialog("Quét CCCD / thẻ", isPresented: $cardIntro, titleVisibility: .visible) {
+            Button("Bắt đầu quét") { scan = .card }
+        } message: {
+            Text("Chụp mặt trước, rồi mặt sau, rồi bấm Lưu. Hai mặt được ghép lên 1 trang A4 đúng kích thước thật để in hoặc nộp hồ sơ.")
         }
         .photosPicker(isPresented: $showPicker, selection: $pickerItems, maxSelectionCount: nil,
                       selectionBehavior: .ordered, matching: .images)
@@ -137,16 +217,47 @@ struct HomeView: View {
                 store.busy = true
                 let imgs = await loadImages(items)
                 store.busy = false
-                await export(imgs)
+                handleImages(imgs)
             }
         }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.pdf, .image], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { Task { await importURLs(urls) } }
         }
-        .onOpenURL { u in Task { await importURLs([u]) } }
+        .onOpenURL { u in
+            guard isRoot else { return }
+            Task { await importURLs([u]) }
+        }
+        .sheet(item: $reviewBatch) { b in
+            ReviewSheet(images: b.images) { imgs, filters in
+                Task { await export(imgs, filters: filters) }
+            }
+        }
         .sheet(item: $share) { ShareSheet(items: [$0.url]) }
         .sheet(isPresented: $showSettings) { SettingsView() }
-        .overlay { if store.busy { BusyHUD(text: store.status) } }
+        .alert("Thư mục mới", isPresented: $askFolder) {
+            TextField("Tên thư mục", text: $folderName)
+            Button("Tạo") {
+                if let f = store.createFolder(folderName), let m = moveAfterCreate { _ = store.move(m, to: f) }
+                moveAfterCreate = nil
+                folderName = ""
+            }
+            Button("Huỷ", role: .cancel) { moveAfterCreate = nil; folderName = "" }
+        }
+        .alert("Đổi tên thư mục", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("Tên thư mục", text: $folderName)
+            Button("Lưu") {
+                if let f = renaming, !store.renameFolder(f, to: folderName) { message = "Không đổi tên được (trùng tên?)." }
+                folderName = ""
+            }
+            Button("Huỷ", role: .cancel) { folderName = "" }
+        }
+        .confirmationDialog("Xoá thư mục \"\(deleting?.name ?? "")\"?",
+                            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                            titleVisibility: .visible) {
+            Button("Xoá thư mục và \(deleting.map { store.docs(in: $0.url).count } ?? 0) tài liệu bên trong", role: .destructive) {
+                if let f = deleting { store.deleteFolder(f) }
+            }
+        }
         .alert(message ?? "", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
             Button("OK", role: .cancel) {}
         }
@@ -157,15 +268,15 @@ struct HomeView: View {
     private var actionCard: some View {
         VStack(spacing: 12) {
             bigButton("Quét tài liệu", icon: "doc.viewfinder", prominent: true, tall: true) {
-                if VNDocumentCameraViewController.isSupported { showScanner = true }
+                if VNDocumentCameraViewController.isSupported { scan = .doc }
                 else { message = "Thiết bị này không hỗ trợ quét tài liệu bằng camera." }
             }
-            HStack(spacing: 12) {
-                bigButton("Ảnh → PDF", icon: "photo.on.rectangle.angled", prominent: false, tall: false) {
-                    showPicker = true
-                }
-                bigButton("Từ Tệp", icon: "folder", prominent: false, tall: false) {
-                    showImporter = true
+            HStack(spacing: 10) {
+                bigButton("Ảnh", icon: "photo.on.rectangle.angled", prominent: false, tall: false) { showPicker = true }
+                bigButton("Tệp", icon: "folder", prominent: false, tall: false) { showImporter = true }
+                bigButton("CCCD", icon: "person.text.rectangle", prominent: false, tall: false) {
+                    if VNDocumentCameraViewController.isSupported { cardIntro = true }
+                    else { message = "Thiết bị này không hỗ trợ quét tài liệu bằng camera." }
                 }
             }
             ScrollView(.horizontal, showsIndicators: false) {
@@ -184,13 +295,21 @@ struct HomeView: View {
                 }
                 .padding(.horizontal, 2)
             }
-            Text("Khổ \((PageSize(rawValue: sizeRaw) ?? .a4).title) · \((PDFQuality(rawValue: qualityRaw) ?? .medium).title)\(ocr ? " · nhận dạng chữ" : "") — quét xong là có PDF ngay")
+            Text(caption)
                 .font(.caption).foregroundColor(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(16)
         .glassBackground(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
         .padding(.vertical, 6)
+    }
+
+    private var caption: String {
+        var s = "Khổ \((PageSize(rawValue: sizeRaw) ?? .a4).title) · \((PDFQuality(rawValue: qualityRaw) ?? .medium).title)"
+        if ocr { s += " · nhận dạng chữ" }
+        if review { s += " · xem lại trước khi lưu" }
+        if let folder { s += " — lưu vào \"\(folder.lastPathComponent)\"" }
+        return s
     }
 
     private func bigButton(_ title: String, icon: String, prominent: Bool, tall: Bool, action: @escaping () -> Void) -> some View {
@@ -203,11 +322,11 @@ struct HomeView: View {
                     }
                     .padding(.vertical, 22)
                 } else {
-                    HStack(spacing: 8) {
-                        Image(systemName: icon).font(.system(size: 18, weight: .semibold))
-                        Text(title).font(.subheadline.weight(.semibold))
+                    VStack(spacing: 5) {
+                        Image(systemName: icon).font(.system(size: 20, weight: .semibold))
+                        Text(title).font(.footnote.weight(.semibold))
                     }
-                    .padding(.vertical, 14)
+                    .padding(.vertical, 12)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -216,6 +335,30 @@ struct HomeView: View {
                         in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         }
         .buttonStyle(.plain)
+    }
+
+    private func folderRow(_ f: FolderRef) -> some View {
+        let ds = store.docs(in: f.url)
+        return NavigationLink(value: f) {
+            HStack(spacing: 12) {
+                Image(systemName: "folder.fill").font(.title2).foregroundStyle(.tint)
+                    .frame(width: 46)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(f.name).font(.body.weight(.medium))
+                    Text("\(ds.count) tài liệu · \(fmtSize(ds.reduce(0) { $0 + $1.size }))")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+            }
+        }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) { deleting = f } label: { Label("Xoá", systemImage: "trash") }
+            Button { folderName = f.name; renaming = f } label: { Label("Đổi tên", systemImage: "pencil") }
+                .tint(.orange)
+        }
+        .contextMenu {
+            Button { folderName = f.name; renaming = f } label: { Label("Đổi tên", systemImage: "pencil") }
+            Button(role: .destructive) { deleting = f } label: { Label("Xoá", systemImage: "trash") }
+        }
     }
 
     @ViewBuilder
@@ -240,6 +383,9 @@ struct HomeView: View {
                 }
                 Text("\(doc.pages) trang · \(fmtSize(doc.size)) · \(fmtDate(doc.date))")
                     .font(.caption).foregroundColor(.secondary)
+                if isRoot && !search.isEmpty && !sameFile(doc.folder, store.root) {
+                    Label(doc.folder.lastPathComponent, systemImage: "folder").font(.caption2).foregroundColor(.secondary)
+                }
             }
         }
         if selecting {
@@ -257,6 +403,7 @@ struct HomeView: View {
                 }
                 .contextMenu {
                     Button { share = ShareItem(url: doc.url) } label: { Label("Chia sẻ", systemImage: "square.and.arrow.up") }
+                    MoveMenu(url: doc.url, onMoved: { _ in }, onNewFolder: { moveAfterCreate = doc.url; askFolder = true })
                     Button(role: .destructive) { store.delete(doc.url) } label: { Label("Xoá", systemImage: "trash") }
                 }
         }
@@ -264,9 +411,9 @@ struct HomeView: View {
 
     private var mergeBar: some View {
         Button {
-            if let u = store.merge(selected), let d = store.doc(for: u) {
+            if let u = store.merge(selected, into: folder), let d = store.doc(for: u) {
                 selecting = false; selected = []
-                path.append(d)
+                nav.path.append(d)
             } else {
                 message = "Không gộp được các file đã chọn."
             }
@@ -281,12 +428,33 @@ struct HomeView: View {
     }
 
     private func open(_ url: URL) {
-        if let d = store.doc(for: url) { path = [d] }
+        if let d = store.doc(for: url) { nav.path.append(d) }
     }
 
-    private func export(_ imgs: [UIImage]) async {
+    private func handleScanned() {
+        let imgs = pending
+        pending = []
         guard !imgs.isEmpty else { return }
-        if let url = await store.create(images: imgs, options: currentOptions(), autoName: autoNameEnabled()) {
+        if pendingKind == .card {
+            Task {
+                if let u = await store.createIDCard(images: imgs, folder: folder) { open(u) }
+                else { message = "Không tạo được PDF." }
+            }
+        } else {
+            handleImages(imgs)
+        }
+    }
+
+    private func handleImages(_ imgs: [UIImage]) {
+        guard !imgs.isEmpty else { return }
+        if review { reviewBatch = ReviewBatch(images: imgs) }
+        else { Task { await export(imgs, filters: nil) } }
+    }
+
+    private func export(_ imgs: [UIImage], filters: [ScanFilter]?) async {
+        guard !imgs.isEmpty else { return }
+        if let url = await store.create(images: imgs, options: currentOptions(), autoName: autoNameEnabled(),
+                                        folder: folder, filters: filters) {
             open(url)
             if autoShare { share = ShareItem(url: url) }
         } else {
@@ -296,252 +464,8 @@ struct HomeView: View {
 
     private func importURLs(_ urls: [URL]) async {
         guard !urls.isEmpty else { return }
-        if let u = await store.importFiles(urls) { open(u) }
+        if let u = await store.importFiles(urls, folder: folder) { open(u) }
         else { message = "Không nhập được tệp đã chọn." }
-    }
-}
-
-// MARK: - Xem / sửa một PDF
-
-struct DocView: View {
-    @EnvironmentObject var store: DocStore
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var url: URL
-    @State private var token = 0
-    @StateObject private var pdf = PDFController()
-    @State private var password: String?
-    @State private var needsPassword = false
-    @State private var showScanner = false
-    @State private var showPicker = false
-    @State private var pickerItems: [PhotosPickerItem] = []
-    @State private var renaming = false
-    @State private var newName = ""
-    @State private var confirmDelete = false
-    @State private var confirmOCR = false
-    @State private var share: ShareItem?
-    @State private var textItem: TextItem?
-    @State private var showOrganizer = false
-    @State private var showPassword = false
-    @State private var searching = false
-    @State private var query = ""
-    @State private var message: String?
-
-    init(doc: PDFDoc) { _url = State(initialValue: doc.url) }
-
-    private var info: PDFDoc? { store.doc(for: url) }
-
-    var body: some View {
-        Group {
-            if needsPassword {
-                UnlockView { pw in
-                    guard PDFStore.open(url, password: pw) != nil else { return false }
-                    password = pw
-                    needsPassword = false
-                    token += 1
-                    return true
-                }
-            } else {
-                PDFKitView(url: url, password: password, controller: pdf)
-                    .id(token)
-                    .ignoresSafeArea(edges: .bottom)
-            }
-        }
-        .onAppear {
-            if password == nil, PDFDocument(url: url)?.isLocked == true { needsPassword = true }
-        }
-        .navigationTitle(url.deletingPathExtension().lastPathComponent)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Button { withAnimation { searching.toggle() }; if !searching { query = ""; pdf.clear() } } label: {
-                    Image(systemName: "magnifyingglass")
-                }
-                .disabled(needsPassword)
-                Button { share = ShareItem(url: url) } label: { Image(systemName: "square.and.arrow.up") }
-                menu
-            }
-        }
-        .safeAreaInset(edge: .top) { if searching && !needsPassword { searchBar } }
-        .safeAreaInset(edge: .bottom) {
-            if let d = info, !needsPassword {
-                HStack(spacing: 6) {
-                    if d.locked { Image(systemName: "lock.fill").foregroundColor(.orange) }
-                    Text("\(d.pages) trang · \(fmtSize(d.size))")
-                }
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 14).padding(.vertical, 8)
-                .glassBackground(Capsule())
-                .padding(.bottom, 8)
-            }
-        }
-        .fullScreenCover(isPresented: $showScanner) {
-            DocumentScanner(onFinish: { imgs in
-                showScanner = false
-                Task { await add(imgs) }
-            }, onCancel: { showScanner = false })
-            .ignoresSafeArea()
-        }
-        .photosPicker(isPresented: $showPicker, selection: $pickerItems, maxSelectionCount: nil,
-                      selectionBehavior: .ordered, matching: .images)
-        .onChange(of: pickerItems) { items in
-            guard !items.isEmpty else { return }
-            pickerItems = []
-            Task {
-                store.status = "Đang tải ảnh…"
-                store.busy = true
-                let imgs = await loadImages(items)
-                store.busy = false
-                await add(imgs)
-            }
-        }
-        .alert("Đổi tên", isPresented: $renaming) {
-            TextField("Tên tài liệu", text: $newName)
-            Button("Lưu") {
-                if let u = store.rename(url, to: newName) { url = u } else { message = "Không đổi tên được." }
-            }
-            Button("Huỷ", role: .cancel) {}
-        }
-        .confirmationDialog("Xoá tài liệu này?", isPresented: $confirmDelete, titleVisibility: .visible) {
-            Button("Xoá", role: .destructive) { store.delete(url); dismiss() }
-        }
-        .confirmationDialog("PDF này chưa có chữ. Nhận dạng chữ ngay trên máy?", isPresented: $confirmOCR, titleVisibility: .visible) {
-            Button("Nhận dạng chữ") { runOCR() }
-        } message: {
-            Text("Các trang sẽ được vẽ lại kèm lớp chữ để tìm kiếm và sao chép được.")
-        }
-        .sheet(item: $share) { ShareSheet(items: [$0.url]) }
-        .sheet(item: $textItem) { TextSheet(text: $0.text) }
-        .sheet(isPresented: $showOrganizer) {
-            PageOrganizer(url: url, password: password) { token += 1 }
-        }
-        .sheet(isPresented: $showPassword) {
-            PasswordSheet { pw in
-                if store.setPassword(url, current: password, new: pw) { password = pw; token += 1; message = "Đã đặt mật khẩu cho PDF." }
-                else { message = "Không đặt được mật khẩu." }
-            }
-        }
-        .alert(message ?? "", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
-            Button("OK", role: .cancel) {}
-        }
-    }
-
-    private var menu: some View {
-        Menu {
-            Section {
-                Button { showScanner = true } label: { Label("Quét thêm trang", systemImage: "doc.viewfinder") }
-                Button { showPicker = true } label: { Label("Thêm trang từ Ảnh", systemImage: "photo") }
-            }
-            Section {
-                Button { showOrganizer = true } label: { Label("Sắp xếp / xoay / xoá trang", systemImage: "square.grid.2x2") }
-                Button { rotateCurrent() } label: { Label("Xoay trang đang xem", systemImage: "rotate.right") }
-                Button(role: .destructive) { deleteCurrent() } label: { Label("Xoá trang đang xem", systemImage: "minus.square") }
-            }
-            Section {
-                Button { openText() } label: { Label("Văn bản trong PDF (OCR)", systemImage: "text.viewfinder") }
-                Menu {
-                    ForEach(PDFQuality.allCases) { q in
-                        Button(q.title) { compress(q) }
-                    }
-                } label: { Label("Nén PDF", systemImage: "arrow.down.right.and.arrow.up.left") }
-                Button { printDoc() } label: { Label("In", systemImage: "printer") }
-            }
-            Section {
-                Button { showPassword = true } label: {
-                    Label(info?.locked == true ? "Đổi mật khẩu" : "Đặt mật khẩu", systemImage: "lock")
-                }
-                if info?.locked == true {
-                    Button {
-                        if store.setPassword(url, current: password, new: nil) { password = nil; token += 1; message = "Đã gỡ mật khẩu." }
-                        else { message = "Không gỡ được mật khẩu." }
-                    } label: { Label("Gỡ mật khẩu", systemImage: "lock.open") }
-                }
-                Button { newName = url.deletingPathExtension().lastPathComponent; renaming = true } label: {
-                    Label("Đổi tên", systemImage: "pencil")
-                }
-                Button(role: .destructive) { confirmDelete = true } label: { Label("Xoá tài liệu", systemImage: "trash") }
-            }
-        } label: { Image(systemName: "ellipsis.circle") }
-        .disabled(needsPassword)
-    }
-
-    private var searchBar: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass").foregroundColor(.secondary)
-            TextField("Tìm chữ trong PDF", text: $query)
-                .submitLabel(.search)
-                .onSubmit { pdf.search(query) }
-            if !pdf.results.isEmpty {
-                Text("\(pdf.index + 1)/\(pdf.results.count)").font(.caption.monospacedDigit()).foregroundColor(.secondary)
-                Button { pdf.step(-1) } label: { Image(systemName: "chevron.up") }
-                Button { pdf.step(1) } label: { Image(systemName: "chevron.down") }
-            } else if pdf.searched {
-                Text("Không thấy").font(.caption).foregroundColor(.secondary)
-            }
-        }
-        .padding(.horizontal, 14).padding(.vertical, 10)
-        .glassBackground(Capsule())
-        .padding(.horizontal).padding(.top, 4)
-    }
-
-    private func add(_ imgs: [UIImage]) async {
-        guard !imgs.isEmpty else { return }
-        if await store.append(images: imgs, to: url, options: currentOptions(), password: password) { token += 1 }
-        else { message = "Không thêm được trang." }
-    }
-
-    private func rotateCurrent() {
-        guard let v = pdf.view, let doc = v.document, let page = v.currentPage else { return }
-        page.rotation = (page.rotation + 90) % 360
-        if PDFStore.save(doc, to: url, password: password) { store.reload(); v.layoutDocumentView() }
-    }
-
-    private func deleteCurrent() {
-        guard let v = pdf.view, let doc = v.document, let i = pdf.currentIndex else { return }
-        if doc.pageCount <= 1 { confirmDelete = true; return }
-        doc.removePage(at: i)
-        if PDFStore.save(doc, to: url, password: password) { store.reload(); token += 1 }
-    }
-
-    private func openText() {
-        guard let d = PDFStore.open(url, password: password) else { return }
-        let s = (d.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.isEmpty { confirmOCR = true } else { textItem = TextItem(text: s) }
-    }
-
-    private func runOCR() {
-        Task {
-            if await store.ocrInPlace(url, password: password) {
-                token += 1
-                openText()
-            } else {
-                message = "Không nhận dạng được chữ."
-            }
-        }
-    }
-
-    private func compress(_ q: PDFQuality) {
-        Task {
-            if let r = await store.compress(url, password: password, quality: q) {
-                message = "Đã tạo bản nén \"\(r.0.deletingPathExtension().lastPathComponent)\": \(fmtSize(r.1)) → \(fmtSize(r.2))"
-            } else {
-                message = "Không nén được PDF."
-            }
-        }
-    }
-
-    private func printDoc() {
-        let c = UIPrintInteractionController.shared
-        let info = UIPrintInfo(dictionary: nil)
-        info.outputType = .general
-        info.jobName = url.deletingPathExtension().lastPathComponent
-        c.printInfo = info
-        if password != nil, let data = PDFStore.open(url, password: password)?.dataRepresentation() {
-            c.printingItem = data
-        } else {
-            c.printingItem = url
-        }
-        c.present(animated: true)
     }
 }
 
@@ -555,7 +479,10 @@ struct SettingsView: View {
     @AppStorage("autoShare") private var autoShare = false
     @AppStorage("ocr") private var ocr = true
     @AppStorage("autoName") private var autoName = true
+    @AppStorage("review") private var review = false
     @AppStorage("lockEnabled") private var lockEnabled = false
+    @State private var drawSignature = false
+    @State private var hasSignature = SignatureStore.load() != nil
 
     var body: some View {
         NavigationStack {
@@ -577,15 +504,27 @@ struct SettingsView: View {
                     Text("\"Nhẹ\" cho file nhỏ để gửi Zalo/email, \"Nét\" để in. \"Theo ảnh\" giữ nguyên tỉ lệ trang theo ảnh quét.")
                 }
                 Section {
+                    Toggle("Xem lại & chỉnh trước khi lưu", isOn: $review)
+                    Toggle("Mở chia sẻ ngay sau khi quét", isOn: $autoShare)
+                } header: { Text("Sau khi quét") } footer: {
+                    Text("Xem lại: cắt khung, xoay, đổi bộ lọc từng trang, sắp xếp hoặc bỏ trang trước khi tạo PDF. Tắt để quét xong là có PDF ngay.")
+                }
+                Section {
                     Toggle("Nhận dạng chữ khi quét", isOn: $ocr)
                     Toggle("Tự đặt tên theo nội dung", isOn: $autoName).disabled(!ocr)
                 } header: { Text("Nhận dạng chữ (OCR)") } footer: {
-                    Text("PDF có lớp chữ ẩn: tìm kiếm, bôi đen, sao chép được chữ. Xử lý ngay trên máy, không cần mạng. Tên file lấy theo dòng chữ đầu tiên.")
+                    Text("PDF có lớp chữ ẩn: tìm kiếm, bôi đen, sao chép được chữ. Xử lý ngay trên máy, không cần mạng.")
                 }
-                Section {
-                    Toggle("Mở chia sẻ ngay sau khi quét", isOn: $autoShare)
-                } footer: {
-                    Text("Bật để quét xong là hiện bảng chia sẻ/lưu PDF luôn.")
+                Section("Chữ ký") {
+                    Button { drawSignature = true } label: {
+                        Label(hasSignature ? "Vẽ lại chữ ký" : "Tạo chữ ký", systemImage: "signature")
+                    }
+                    if hasSignature {
+                        Button(role: .destructive) {
+                            try? FileManager.default.removeItem(at: SignatureStore.url)
+                            hasSignature = false
+                        } label: { Label("Xoá chữ ký đã lưu", systemImage: "trash") }
+                    }
                 }
                 Section {
                     Toggle("Khoá app bằng Face ID", isOn: Binding(get: { lockEnabled }, set: { v in
@@ -595,7 +534,7 @@ struct SettingsView: View {
                     Text("Muốn khoá riêng từng file (kể cả khi gửi đi), mở file › ••• › Đặt mật khẩu.")
                 }
                 Section {
-                    Label("PDF được lưu trong app Tệp › Trên iPhone › Quét PDF. Có thể mở PDF/ảnh từ app khác bằng \"Mở bằng Quét PDF\".", systemImage: "folder")
+                    Label("PDF được lưu trong app Tệp › Trên iPhone › Quét PDF (kể cả thư mục). Có thể mở PDF/ảnh từ app khác bằng \"Mở bằng Quét PDF\".", systemImage: "folder")
                         .font(.footnote)
                     HStack {
                         Text("Phiên bản")
@@ -609,6 +548,9 @@ struct SettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Xong") { dismiss() } }
+            }
+            .sheet(isPresented: $drawSignature) {
+                SignatureDrawSheet { _ in hasSignature = true }
             }
         }
     }
