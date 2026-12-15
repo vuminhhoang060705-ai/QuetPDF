@@ -6,7 +6,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.0"
+    MARKETING_VERSION: "1.1"
     CURRENT_PROJECT_VERSION: "1"
 targets:
   QuetPDF:
@@ -31,7 +31,15 @@ targets:
         CFBundleLocalizations: [vi]
         NSCameraUsageDescription: Quét PDF cần dùng camera để quét tài liệu.
         NSPhotoLibraryUsageDescription: Quét PDF cần quyền truy cập Ảnh để chuyển ảnh thành PDF.
+        NSFaceIDUsageDescription: Dùng Face ID để khoá app, bảo vệ tài liệu của bạn.
         UIFileSharingEnabled: true
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: PDF
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [com.adobe.pdf]
+          - CFBundleTypeName: Image
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.image]
         LSSupportsOpeningDocumentsInPlace: true
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
