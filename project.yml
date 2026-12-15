@@ -6,7 +6,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.1"
+    MARKETING_VERSION: "1.2"
     CURRENT_PROJECT_VERSION: "1"
 targets:
   QuetPDF:
@@ -31,6 +31,7 @@ targets:
         CFBundleLocalizations: [vi]
         NSCameraUsageDescription: Quét PDF cần dùng camera để quét tài liệu.
         NSPhotoLibraryUsageDescription: Quét PDF cần quyền truy cập Ảnh để chuyển ảnh thành PDF.
+        NSPhotoLibraryAddUsageDescription: Quét PDF cần quyền lưu ảnh JPG xuất từ PDF vào thư viện Ảnh.
         NSFaceIDUsageDescription: Dùng Face ID để khoá app, bảo vệ tài liệu của bạn.
         UIFileSharingEnabled: true
         CFBundleDocumentTypes:
