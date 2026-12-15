@@ -78,6 +78,12 @@ struct PDFOptions {
     var pageSize: PageSize
     var quality: PDFQuality
     var ocr: Bool
+    /// Ghi đè kích thước ảnh / độ nén JPEG (dùng khi nén theo dung lượng).
+    var maxSide: CGFloat? = nil
+    var jpeg: CGFloat? = nil
+
+    var side: CGFloat { maxSide ?? quality.maxSide }
+    var jpegQ: CGFloat { jpeg ?? quality.jpeg }
 }
 
 /// Cài đặt hiện tại (đọc thẳng từ UserDefaults).
@@ -90,6 +96,7 @@ func currentOptions() -> PDFOptions {
 }
 
 func autoNameEnabled() -> Bool { UserDefaults.standard.object(forKey: "autoName") as? Bool ?? true }
+func reviewEnabled() -> Bool { UserDefaults.standard.bool(forKey: "review") }
 
 // MARK: - Nhận dạng chữ (OCR) ngay trên máy
 
@@ -225,15 +232,17 @@ enum PDFMaker {
 
     @discardableResult
     static func make(images: [UIImage], options: PDFOptions, title: String, to url: URL,
-                     progress: ((Int) -> Void)? = nil) throws -> String {
-        try make(count: images.count, image: { images[$0] }, options: options, title: title, to: url, progress: progress)
+                     filters: [ScanFilter]? = nil, progress: ((Int) -> Void)? = nil) throws -> String {
+        try make(count: images.count, image: { images[$0] }, options: options, title: title, to: url,
+                 pageFilter: filters.map { f -> (Int) -> ScanFilter in { i in i < f.count ? f[i] : options.filter } },
+                 progress: progress)
     }
 
     /// Tạo PDF từ count trang; ảnh từng trang lấy dần qua image(i) để đỡ tốn RAM.
     /// Trả về toàn bộ chữ nhận dạng được.
     @discardableResult
     static func make(count: Int, image: (Int) -> UIImage?, options: PDFOptions, title: String, to url: URL,
-                     progress: ((Int) -> Void)? = nil) throws -> String {
+                     pageFilter: ((Int) -> ScanFilter)? = nil, progress: ((Int) -> Void)? = nil) throws -> String {
         let fmt = UIGraphicsPDFRendererFormat()
         fmt.documentInfo = [
             kCGPDFContextTitle as String: title,
@@ -246,9 +255,9 @@ enum PDFMaker {
                 autoreleasepool {
                     progress?(i + 1)
                     guard let img = image(i) else { return }
-                    let n = normalized(img, maxSide: options.quality.maxSide)
-                    let f = filtered(n, options.filter)
-                    guard let page = jpegImage(f, quality: options.quality.jpeg) else { return }
+                    let n = normalized(img, maxSide: options.side)
+                    let f = filtered(n, pageFilter?(i) ?? options.filter)
+                    guard let page = jpegImage(f, quality: options.jpegQ) else { return }
                     let px = page.size
                     var pageRect: CGRect
                     var drawRect: CGRect
@@ -279,4 +288,131 @@ enum PDFMaker {
         }
         return texts.joined(separator: "\n\n")
     }
+
+    /// Xoay ảnh 90° theo chiều kim đồng hồ.
+    static func rotate90(_ img: UIImage) -> UIImage {
+        let s = img.size
+        let f = UIGraphicsImageRendererFormat()
+        f.scale = img.scale
+        f.opaque = true
+        return UIGraphicsImageRenderer(size: CGSize(width: s.height, height: s.width), format: f).image { ctx in
+            let cg = ctx.cgContext
+            cg.translateBy(x: s.height, y: 0)
+            cg.rotate(by: .pi / 2)
+            img.draw(in: CGRect(origin: .zero, size: s))
+        }
+    }
+
+    /// Thu nhỏ, xoay (số lần 90°) rồi cắt theo khung chuẩn hoá 0…1.
+    static func prepare(_ img: UIImage, turns: Int, crop: CGRect, maxSide: CGFloat) -> UIImage {
+        var n = normalized(img, maxSide: maxSide)
+        for _ in 0..<((turns % 4 + 4) % 4) { n = rotate90(n) }
+        let full = CGRect(x: 0, y: 0, width: 1, height: 1)
+        if crop != full, let cg = n.cgImage {
+            let w = CGFloat(cg.width), h = CGFloat(cg.height)
+            let r = CGRect(x: crop.minX * w, y: crop.minY * h, width: crop.width * w, height: crop.height * h).integral
+            if let c = cg.cropping(to: r) { n = UIImage(cgImage: c) }
+        }
+        return n
+    }
+
+    /// CCCD / thẻ: mỗi trang A4 đặt 2 mặt thẻ đúng kích thước thật (85,6 × 54 mm).
+    static func makeIDCards(images: [UIImage], options: PDFOptions, title: String, to url: URL) throws {
+        let fmt = UIGraphicsPDFRendererFormat()
+        fmt.documentInfo = [
+            kCGPDFContextTitle as String: title,
+            kCGPDFContextCreator as String: "Quét PDF"
+        ]
+        let pageRect = CGRect(x: 0, y: 0, width: 595, height: 842)
+        let cardW: CGFloat = 85.6 / 25.4 * 72
+        let cardH: CGFloat = 53.98 / 25.4 * 72
+        let renderer = UIGraphicsPDFRenderer(bounds: pageRect, format: fmt)
+        try renderer.writePDF(to: url) { ctx in
+            var i = 0
+            while i < images.count {
+                ctx.beginPage()
+                UIColor.white.setFill()
+                UIRectFill(pageRect)
+                for j in 0..<2 where i + j < images.count {
+                    autoreleasepool {
+                        var n = normalized(images[i + j], maxSide: min(options.side, 1800))
+                        if n.size.height > n.size.width { n = rotate90(n) }
+                        let f = filtered(n, options.filter)
+                        guard let img = jpegImage(f, quality: max(options.jpegQ, 0.75)) else { return }
+                        let box = CGRect(x: (pageRect.width - cardW) / 2, y: 130 + CGFloat(j) * (cardH + 80),
+                                         width: cardW, height: cardH)
+                        let k = min(box.width / img.size.width, box.height / img.size.height)
+                        let w = img.size.width * k, h = img.size.height * k
+                        let r = CGRect(x: box.midX - w / 2, y: box.midY - h / 2, width: w, height: h)
+                        img.draw(in: r)
+                        UIColor(white: 0.8, alpha: 1).setStroke()
+                        let path = UIBezierPath(rect: r)
+                        path.lineWidth = 0.5
+                        path.stroke()
+                    }
+                }
+                i += 2
+            }
+        }
+    }
+}
+
+// MARK: - Chữ mờ (watermark)
+
+struct WatermarkSpec {
+    var text: String
+    var color: UIColor
+    var opacity: CGFloat
+    var scale: CGFloat
+    var tiled: Bool
+
+    /// Vẽ trong hệ toạ độ UIKit (gốc trên-trái) của trang kích thước size.
+    func draw(in cg: CGContext, size: CGSize) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        UIGraphicsPushContext(cg)
+        defer { UIGraphicsPopContext() }
+        cg.saveGState()
+        cg.translateBy(x: size.width / 2, y: size.height / 2)
+        cg.rotate(by: -atan2(size.height, size.width))
+        let diag = hypot(size.width, size.height)
+        var fs = min(size.width, size.height) * scale
+        func attr(_ f: CGFloat) -> NSAttributedString {
+            NSAttributedString(string: t, attributes: [
+                .font: UIFont.boldSystemFont(ofSize: f),
+                .foregroundColor: color.withAlphaComponent(opacity)
+            ])
+        }
+        var s = attr(fs)
+        if !tiled, s.size().width > diag * 0.85 {
+            fs *= diag * 0.85 / s.size().width
+            s = attr(fs)
+        }
+        let w = s.size()
+        if tiled {
+            let stepY = w.height * 3
+            let stepX = w.width + fs * 3
+            var y = -diag / 2
+            var row = 0
+            while y < diag / 2 {
+                var x = -diag / 2 - (row % 2 == 0 ? 0 : stepX / 2)
+                while x < diag / 2 {
+                    s.draw(at: CGPoint(x: x, y: y))
+                    x += stepX
+                }
+                y += stepY
+                row += 1
+            }
+        } else {
+            s.draw(at: CGPoint(x: -w.width / 2, y: -w.height / 2))
+        }
+        cg.restoreGState()
+    }
+}
+
+/// Kích thước trang (point) đã tính chiều xoay.
+func rotatedSize(_ page: PDFPage) -> CGSize {
+    var b = page.bounds(for: .mediaBox).size
+    if page.rotation % 180 != 0 { b = CGSize(width: b.height, height: b.width) }
+    return b
 }
