@@ -2,6 +2,7 @@ import SwiftUI
 import PDFKit
 import PhotosUI
 import VisionKit
+import LocalAuthentication
 
 // MARK: - Giao diện iOS 26/27: bo góc + Liquid Glass
 
@@ -59,6 +60,7 @@ struct PDFDoc: Identifiable, Hashable {
     let date: Date
     let size: Int64
     let pages: Int
+    let locked: Bool
 }
 
 struct ShareItem: Identifiable {
@@ -66,26 +68,54 @@ struct ShareItem: Identifiable {
     var id: URL { url }
 }
 
+struct TextItem: Identifiable {
+    let id = UUID()
+    let text: String
+}
+
+enum DocSort: String, CaseIterable, Identifiable {
+    case date, name, size
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .date: return "Mới nhất"
+        case .name: return "Tên A–Z"
+        case .size: return "Dung lượng lớn nhất"
+        }
+    }
+}
+
 @MainActor
 final class DocStore: ObservableObject {
     @Published var docs: [PDFDoc] = []
     @Published var busy = false
+    @Published var status = ""
+
+    /// Lưu sẵn số trang… theo ngày sửa + dung lượng, không phải mở lại từng PDF mỗi lần.
+    private var meta: [String: PDFDoc] = [:]
 
     let folder: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 
     init() { reload() }
 
+    var totalSize: Int64 { docs.reduce(0) { $0 + $1.size } }
+
     func reload() {
         let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
         let urls = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? []
+        var seen: [String: PDFDoc] = [:]
         docs = urls.filter { $0.pathExtension.lowercased() == "pdf" }.map { u in
             let v = try? u.resourceValues(forKeys: Set(keys))
-            return PDFDoc(url: u,
-                          date: v?.contentModificationDate ?? Date(),
-                          size: Int64(v?.fileSize ?? 0),
-                          pages: PDFDocument(url: u)?.pageCount ?? 0)
+            let date = v?.contentModificationDate ?? Date()
+            let size = Int64(v?.fileSize ?? 0)
+            if let m = meta[u.path], m.date == date, m.size == size { seen[u.path] = m; return m }
+            let d = PDFDocument(url: u)
+            let doc = PDFDoc(url: u, date: date, size: size, pages: d?.pageCount ?? 0, locked: d?.isEncrypted ?? false)
+            seen[u.path] = doc
+            return doc
         }
         .sorted { $0.date > $1.date }
+        meta = seen
     }
 
     func doc(for url: URL) -> PDFDoc? { docs.first { $0.url.standardizedFileURL == url.standardizedFileURL } }
@@ -97,7 +127,7 @@ final class DocStore: ObservableObject {
     }
 
     private func cleaned(_ name: String) -> String {
-        let bad = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+        let bad = CharacterSet(charactersIn: "/\\:?%*|\"<>").union(.newlines)
         let s = name.components(separatedBy: bad).joined(separator: "-").trimmingCharacters(in: .whitespacesAndNewlines)
         return s.isEmpty ? defaultName() : s
     }
@@ -113,38 +143,122 @@ final class DocStore: ObservableObject {
         return url
     }
 
-    /// Ảnh → PDF mới. Trả về đường dẫn file.
-    func create(images: [UIImage], options: PDFOptions) async -> URL? {
+    nonisolated private func report(_ s: String) {
+        Task { @MainActor in self.status = s }
+    }
+
+    private func begin(_ s: String) { status = s; busy = true }
+
+    /// Ảnh → PDF mới (kèm OCR, tự đặt tên theo nội dung). Trả về đường dẫn file.
+    func create(images: [UIImage], options: PDFOptions, autoName: Bool) async -> URL? {
         guard !images.isEmpty else { return nil }
-        busy = true
+        begin("Đang tạo PDF…")
         defer { busy = false }
         let url = uniqueURL(defaultName())
         let title = url.deletingPathExtension().lastPathComponent
-        let ok = await Task.detached(priority: .userInitiated) { () -> Bool in
-            do { try PDFMaker.make(images: images, options: options, title: title, to: url); return true }
-            catch { return false }
+        let n = images.count
+        let text: String? = await Task.detached(priority: .userInitiated) { [weak self] in
+            try? PDFMaker.make(images: images, options: options, title: title, to: url) { i in
+                self?.report(options.ocr ? "Đang xử lý & nhận dạng chữ trang \(i)/\(n)…" : "Đang xử lý trang \(i)/\(n)…")
+            }
         }.value
+        guard let text else { reload(); return nil }
+        var final = url
+        if autoName, options.ocr, let t = OCR.title(from: text), let u = rename(url, to: t) { final = u }
         reload()
-        return ok ? url : nil
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        return final
     }
 
     /// Thêm trang vào cuối một PDF có sẵn.
-    func append(images: [UIImage], to url: URL, options: PDFOptions) async -> Bool {
+    func append(images: [UIImage], to url: URL, options: PDFOptions, password: String?) async -> Bool {
         guard !images.isEmpty else { return false }
-        busy = true
+        begin("Đang thêm trang…")
         defer { busy = false }
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".pdf")
-        let ok = await Task.detached(priority: .userInitiated) { () -> Bool in
+        let n = images.count
+        let ok = await Task.detached(priority: .userInitiated) { [weak self] () -> Bool in
             do {
-                try PDFMaker.make(images: images, options: options, title: "", to: tmp)
-                guard let doc = PDFDocument(url: url), let add = PDFDocument(url: tmp) else { return false }
+                try PDFMaker.make(images: images, options: options, title: "", to: tmp) { i in
+                    self?.report("Đang thêm trang \(i)/\(n)…")
+                }
+                guard let doc = PDFStore.open(url, password: password), let add = PDFDocument(url: tmp) else { return false }
                 for i in 0..<add.pageCount {
                     if let p = add.page(at: i) { doc.insert(p, at: doc.pageCount) }
                 }
-                return PDFStore.save(doc, to: url)
+                return PDFStore.save(doc, to: url, password: password)
             } catch { return false }
         }.value
         try? FileManager.default.removeItem(at: tmp)
+        reload()
+        return ok
+    }
+
+    /// Nhập PDF/ảnh từ app Tệp hoặc "Mở bằng". Ảnh được gộp thành 1 PDF.
+    func importFiles(_ urls: [URL]) async -> URL? {
+        var images: [UIImage] = []
+        var last: URL?
+        begin("Đang nhập tệp…")
+        for u in urls {
+            let access = u.startAccessingSecurityScopedResource()
+            if u.pathExtension.lowercased() == "pdf" {
+                if u.deletingLastPathComponent().standardizedFileURL == folder.standardizedFileURL {
+                    last = u
+                } else {
+                    let dest = uniqueURL(u.deletingPathExtension().lastPathComponent)
+                    if (try? FileManager.default.copyItem(at: u, to: dest)) != nil { last = dest }
+                }
+            } else if let data = try? Data(contentsOf: u), let img = UIImage(data: data) {
+                images.append(img)
+            }
+            if access { u.stopAccessingSecurityScopedResource() }
+            if u.path.contains("/Inbox/") { try? FileManager.default.removeItem(at: u) }
+        }
+        busy = false
+        reload()
+        if !images.isEmpty, let made = await create(images: images, options: currentOptions(), autoName: autoNameEnabled()) {
+            last = made
+        }
+        return last
+    }
+
+    /// Nén PDF thành file mới. Trả về (file mới, dung lượng trước, sau).
+    func compress(_ url: URL, password: String?, quality: PDFQuality) async -> (URL, Int64, Int64)? {
+        begin("Đang nén PDF…")
+        defer { busy = false }
+        let name = url.deletingPathExtension().lastPathComponent
+        let dest = uniqueURL(name + " (nén)")
+        let before = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        let ok = await Task.detached(priority: .userInitiated) { [weak self] () -> Bool in
+            let hasText = !(PDFStore.open(url, password: password)?.string ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return PDFStore.rebuild(url, password: password, quality: quality, ocr: hasText, to: dest) { i, n in
+                self?.report("Đang nén trang \(i)/\(n)…")
+            }
+        }.value
+        reload()
+        guard ok else { return nil }
+        let after = Int64((try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        return (dest, before, after)
+    }
+
+    /// Nhận dạng chữ cho PDF chưa có chữ (ghi đè file hiện tại).
+    func ocrInPlace(_ url: URL, password: String?) async -> Bool {
+        begin("Đang nhận dạng chữ…")
+        defer { busy = false }
+        let ok = await Task.detached(priority: .userInitiated) { [weak self] () -> Bool in
+            PDFStore.rebuild(url, password: password, quality: .high, ocr: true, to: url) { i, n in
+                self?.report("Đang nhận dạng chữ trang \(i)/\(n)…")
+            }
+        }.value
+        reload()
+        return ok
+    }
+
+    /// Đặt / đổi / gỡ mật khẩu (new = nil để gỡ).
+    func setPassword(_ url: URL, current: String?, new: String?) -> Bool {
+        guard let d = PDFStore.open(url, password: current) else { return false }
+        let ok = PDFStore.save(d, to: url, password: new)
         reload()
         return ok
     }
@@ -154,6 +268,7 @@ final class DocStore: ObservableObject {
         if dest.standardizedFileURL == url.standardizedFileURL { return url }
         do {
             try FileManager.default.moveItem(at: url, to: dest)
+            thumbCache.removeObject(forKey: url.path as NSString)
             reload()
             return dest
         } catch { return nil }
@@ -165,11 +280,11 @@ final class DocStore: ObservableObject {
         reload()
     }
 
-    /// Gộp nhiều PDF thành một file mới.
+    /// Gộp nhiều PDF thành một file mới (bỏ qua file có mật khẩu).
     func merge(_ urls: [URL]) -> URL? {
         let out = PDFDocument()
         for u in urls {
-            guard let d = PDFDocument(url: u) else { continue }
+            guard let d = PDFStore.open(u, password: nil) else { continue }
             for i in 0..<d.pageCount { if let p = d.page(at: i) { out.insert(p, at: out.pageCount) } }
         }
         guard out.pageCount > 0 else { return nil }
@@ -181,18 +296,65 @@ final class DocStore: ObservableObject {
 }
 
 enum PDFStore {
-    /// Ghi ra file tạm rồi thay thế, tránh hỏng file khi lỗi giữa chừng.
-    static func save(_ doc: PDFDocument, to url: URL) -> Bool {
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".pdf")
-        guard doc.write(to: tmp) else { return false }
+    /// Mở PDF, tự mở khoá nếu có mật khẩu.
+    static func open(_ url: URL, password: String?) -> PDFDocument? {
+        guard let d = PDFDocument(url: url) else { return nil }
+        if d.isLocked {
+            guard let p = password, d.unlock(withPassword: p) else { return nil }
+        }
+        return d
+    }
+
+    private static func place(_ tmp: URL, at url: URL) -> Bool {
         do {
-            _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
+            if FileManager.default.fileExists(atPath: url.path) {
+                _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
+            } else {
+                try FileManager.default.moveItem(at: tmp, to: url)
+            }
             thumbCache.removeObject(forKey: url.path as NSString)
             return true
         } catch {
             try? FileManager.default.removeItem(at: tmp)
             return false
         }
+    }
+
+    /// Ghi ra file tạm rồi thay thế, tránh hỏng file khi lỗi giữa chừng.
+    static func save(_ doc: PDFDocument, to url: URL, password: String? = nil) -> Bool {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".pdf")
+        var opts: [PDFDocumentWriteOption: Any] = [:]
+        if let p = password, !p.isEmpty {
+            opts[.userPasswordOption] = p
+            opts[.ownerPasswordOption] = p
+        }
+        guard doc.write(to: tmp, withOptions: opts.isEmpty ? nil : opts) else { return false }
+        return place(tmp, at: url)
+    }
+
+    /// Vẽ lại toàn bộ trang (nén / nhận dạng chữ), giữ nguyên mật khẩu.
+    static func rebuild(_ src: URL, password: String?, quality: PDFQuality, ocr: Bool, to dest: URL,
+                        progress: ((Int, Int) -> Void)? = nil) -> Bool {
+        guard let doc = open(src, password: password), doc.pageCount > 0 else { return false }
+        let n = doc.pageCount
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".pdf")
+        let opts = PDFOptions(filter: .color, pageSize: .fit, quality: quality, ocr: ocr)
+        do {
+            try PDFMaker.make(count: n, image: { i in
+                doc.page(at: i).map { PDFMaker.pageImage($0, maxSide: quality.maxSide) }
+            }, options: opts, title: dest.deletingPathExtension().lastPathComponent, to: tmp) { i in
+                progress?(i, n)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: tmp)
+            return false
+        }
+        if let p = password, !p.isEmpty {
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            guard let out = PDFDocument(url: tmp) else { return false }
+            return save(out, to: dest, password: p)
+        }
+        return place(tmp, at: dest)
     }
 }
 
@@ -210,7 +372,9 @@ struct PDFThumb: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: Radius.thumb, style: .continuous).fill(Color.gray.opacity(0.15))
-            if let image {
+            if doc.locked {
+                Image(systemName: "lock.doc.fill").font(.title2).foregroundColor(.secondary)
+            } else if let image {
                 Image(uiImage: image).resizable().scaledToFit()
             } else {
                 Image(systemName: "doc.text").foregroundColor(.secondary)
@@ -220,6 +384,7 @@ struct PDFThumb: View {
         .clipShape(RoundedRectangle(cornerRadius: Radius.thumb, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: Radius.thumb, style: .continuous).stroke(Color.gray.opacity(0.25), lineWidth: 0.5))
         .task(id: doc) {
+            if doc.locked { return }
             let key = doc.url.path as NSString
             if let c = thumbCache.object(forKey: key) { image = c; return }
             let url = doc.url
@@ -279,15 +444,50 @@ func loadImages(_ items: [PhotosPickerItem]) async -> [UIImage] {
 
 final class PDFController: ObservableObject {
     weak var view: PDFView?
+    @Published var results: [PDFSelection] = []
+    @Published var index = 0
+    @Published var searched = false
+
     var currentIndex: Int? {
         guard let v = view, let d = v.document, let p = v.currentPage else { return nil }
         let i = d.index(for: p)
         return i == NSNotFound ? nil : i
     }
+
+    func search(_ q: String) {
+        guard let v = view, let d = v.document else { return }
+        let s = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        results = s.isEmpty ? [] : d.findString(s, withOptions: [.caseInsensitive, .diacriticInsensitive])
+        searched = !s.isEmpty
+        v.highlightedSelections = results.isEmpty ? nil : results
+        index = 0
+        show()
+    }
+
+    func step(_ d: Int) {
+        guard !results.isEmpty else { return }
+        index = (index + d + results.count) % results.count
+        show()
+    }
+
+    private func show() {
+        guard let v = view, index < results.count else { return }
+        let sel = results[index]
+        v.setCurrentSelection(sel, animate: true)
+        v.go(to: sel)
+    }
+
+    func clear() {
+        results = []
+        searched = false
+        view?.highlightedSelections = nil
+        view?.clearSelection()
+    }
 }
 
 struct PDFKitView: UIViewRepresentable {
     let url: URL
+    let password: String?
     let controller: PDFController
 
     func makeUIView(context: Context) -> PDFView {
@@ -297,7 +497,7 @@ struct PDFKitView: UIViewRepresentable {
         v.displayDirection = .vertical
         v.pageShadowsEnabled = true
         v.backgroundColor = .secondarySystemBackground
-        v.document = PDFDocument(url: url)
+        v.document = PDFStore.open(url, password: password)
         controller.view = v
         return v
     }
@@ -320,4 +520,11 @@ struct BusyHUD: View {
             .glassBackground(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
         }
     }
+}
+
+func authenticate(_ reason: String) async -> Bool {
+    let ctx = LAContext()
+    var err: NSError?
+    guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else { return false }
+    return (try? await ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)) ?? false
 }
