@@ -1,5 +1,6 @@
 import UIKit
 import PDFKit
+import Vision
 import CoreImage
 import CoreImage.CIFilterBuiltins
 
@@ -76,6 +77,55 @@ struct PDFOptions {
     var filter: ScanFilter
     var pageSize: PageSize
     var quality: PDFQuality
+    var ocr: Bool
+}
+
+/// Cài đặt hiện tại (đọc thẳng từ UserDefaults).
+func currentOptions() -> PDFOptions {
+    let d = UserDefaults.standard
+    return PDFOptions(filter: ScanFilter(rawValue: d.string(forKey: "filter") ?? "") ?? .enhanced,
+                      pageSize: PageSize(rawValue: d.string(forKey: "pageSize") ?? "") ?? .a4,
+                      quality: PDFQuality(rawValue: d.string(forKey: "quality") ?? "") ?? .medium,
+                      ocr: d.object(forKey: "ocr") as? Bool ?? true)
+}
+
+func autoNameEnabled() -> Bool { UserDefaults.standard.object(forKey: "autoName") as? Bool ?? true }
+
+// MARK: - Nhận dạng chữ (OCR) ngay trên máy
+
+struct OCRLine {
+    let text: String
+    let box: CGRect   // toạ độ chuẩn hoá 0…1, gốc ở dưới-trái
+}
+
+enum OCR {
+    static func recognize(_ cg: CGImage) -> [OCRLine] {
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .accurate
+        req.usesLanguageCorrection = true
+        let supported = (try? req.supportedRecognitionLanguages()) ?? []
+        let want = ["vi-VT", "vi-VN", "vi", "en-US"].filter { supported.contains($0) }
+        if want.contains(where: { $0.hasPrefix("vi") }) {
+            req.recognitionLanguages = want
+        } else {
+            req.automaticallyDetectsLanguage = true
+        }
+        let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+        try? handler.perform([req])
+        return (req.results ?? []).compactMap { o in
+            guard let c = o.topCandidates(1).first else { return nil }
+            return OCRLine(text: c.string, box: o.boundingBox)
+        }
+    }
+
+    /// Dòng đầu tiên có nghĩa, dùng để đặt tên file.
+    static func title(from text: String) -> String? {
+        for raw in text.split(whereSeparator: { $0.isNewline }) {
+            let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.filter({ $0.isLetter }).count >= 3 { return String(s.prefix(40)) }
+        }
+        return nil
+    }
 }
 
 // MARK: - Tạo PDF
@@ -140,16 +190,62 @@ enum PDFMaker {
         return UIImage(cgImage: cg)
     }
 
-    static func make(images: [UIImage], options: PDFOptions, title: String, to url: URL) throws {
+    /// Lớp chữ trong suốt đặt đúng vị trí trên ảnh → PDF tìm kiếm & sao chép được.
+    static func drawText(_ lines: [OCRLine], in r: CGRect, ctx: CGContext) {
+        ctx.saveGState()
+        ctx.setTextDrawingMode(.invisible)
+        for l in lines {
+            let b = CGRect(x: r.minX + l.box.minX * r.width,
+                           y: r.minY + (1 - l.box.maxY) * r.height,
+                           width: l.box.width * r.width,
+                           height: l.box.height * r.height)
+            guard b.width > 2, b.height > 2 else { continue }
+            let s = NSAttributedString(string: l.text, attributes: [
+                .font: UIFont.systemFont(ofSize: b.height * 0.82),
+                .foregroundColor: UIColor.clear
+            ])
+            let w = s.size().width
+            guard w > 0 else { continue }
+            ctx.saveGState()
+            ctx.translateBy(x: b.minX, y: b.minY)
+            ctx.scaleBy(x: b.width / w, y: 1)
+            s.draw(at: .zero)
+            ctx.restoreGState()
+        }
+        ctx.restoreGState()
+    }
+
+    /// Ảnh của một trang PDF có sẵn (đã tính chiều xoay).
+    static func pageImage(_ page: PDFPage, maxSide: CGFloat) -> UIImage {
+        var b = page.bounds(for: .mediaBox).size
+        if page.rotation % 180 != 0 { b = CGSize(width: b.height, height: b.width) }
+        let k = maxSide / max(b.width, b.height, 1)
+        return page.thumbnail(of: CGSize(width: b.width * k, height: b.height * k), for: .mediaBox)
+    }
+
+    @discardableResult
+    static func make(images: [UIImage], options: PDFOptions, title: String, to url: URL,
+                     progress: ((Int) -> Void)? = nil) throws -> String {
+        try make(count: images.count, image: { images[$0] }, options: options, title: title, to: url, progress: progress)
+    }
+
+    /// Tạo PDF từ count trang; ảnh từng trang lấy dần qua image(i) để đỡ tốn RAM.
+    /// Trả về toàn bộ chữ nhận dạng được.
+    @discardableResult
+    static func make(count: Int, image: (Int) -> UIImage?, options: PDFOptions, title: String, to url: URL,
+                     progress: ((Int) -> Void)? = nil) throws -> String {
         let fmt = UIGraphicsPDFRendererFormat()
         fmt.documentInfo = [
             kCGPDFContextTitle as String: title,
             kCGPDFContextCreator as String: "Quét PDF"
         ]
+        var texts: [String] = []
         let renderer = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 595, height: 842), format: fmt)
         try renderer.writePDF(to: url) { ctx in
-            for img in images {
+            for i in 0..<count {
                 autoreleasepool {
+                    progress?(i + 1)
+                    guard let img = image(i) else { return }
                     let n = normalized(img, maxSide: options.quality.maxSide)
                     let f = filtered(n, options.filter)
                     guard let page = jpegImage(f, quality: options.quality.jpeg) else { return }
@@ -173,8 +269,14 @@ enum PDFMaker {
                     UIColor.white.setFill()
                     UIRectFill(pageRect)
                     page.draw(in: drawRect)
+                    if options.ocr, let cg = f.cgImage {
+                        let lines = OCR.recognize(cg)
+                        drawText(lines, in: drawRect, ctx: ctx.cgContext)
+                        texts.append(lines.map { $0.text }.joined(separator: "\n"))
+                    }
                 }
             }
         }
+        return texts.joined(separator: "\n\n")
     }
 }
